@@ -60,15 +60,22 @@ display answers.
 - **The host must keep talking.** While the host holds control, 2 s without
   a command returns control to the knob, which is then disarmed, so the
   motor stops if the laptop sleeps, crashes or is unplugged. A person typing
-  `t 50` into a terminal therefore sees the motor stop after 2 s; the web
-  page resends the setpoint for as long as it runs.
-- **The web page sends its keepalives in reply to the 10 Hz status lines,
-  not from a timer.** Browsers slow timers in background tabs to once a
-  second or less, which would trip the 2 s timeout. The page's run timer
-  is checked the same way.
-- **The page ends its run when the device reports `src=pot`** (after a
+  `t 50` into a terminal therefore sees the motor stop after 2 s; the
+  bridge resends the setpoint every 0.4 s for as long as a run lasts.
+- **The bridge, not the page, owns a run**: speed, stop timer and
+  keepalives. Browsers slow timers in background tabs to once a second or
+  less, which would trip the 2 s timeout and make the stop timer late; the
+  Python process has no such limit. The page only shows state and sends
+  button presses.
+- **The bridge ends its run when the device reports `src=pot`** (after a
   timeout or a reset). Otherwise its next keepalive would silently spin the
   motor back up.
+- **The bridge stops the motor when the last page disconnects**, so nothing
+  runs with no page open to stop it. Reloading the only open page therefore
+  stops a run.
+- **The bridge listens on 127.0.0.1 only.** `--host` can open it to the
+  network, but there is no login, so anyone who can reach it can run the
+  motor.
 - **The throttle ramps up at most 0 to 100 % in 1 s and drops at once**
   (`RAMP_UP_PER_S` in [logic/src/lib.rs](logic/src/lib.rs)). A soft start
   keeps the substrate on the chuck; a stop is never delayed.
@@ -109,8 +116,8 @@ esp-hal's `UsbSerialJtag::write` waits until the host has read the FIFO. With
 no host reading (USB unplugged, port closed, board on ESC power), it would
 hang the main loop forever. The firmware writes with `write_byte_nb` and
 drops what does not fit. A host that opens the port late first sees up to
-64 bytes of old output, possibly a partial line. The page ignores lines it
-cannot parse.
+64 bytes of old output, possibly a partial line. The bridge logs lines it
+cannot parse and moves on.
 
 ## OLED
 
@@ -128,8 +135,31 @@ that crate and the peripherals. They are separate crates rather than a
 workspace because the firmware's `.cargo/config.toml` forces the RISC-V
 target.
 
-## Web page
+## Bridge and page
 
-Web Serial exists only in Chromium browsers (Chrome, Edge). Firefox and
-Safari cannot open the port. The page opens straight from disk (`file://`
-is a secure context).
+`mise run bridge` starts [bridge/spin_bridge.py](bridge/spin_bridge.py),
+which serves the page at http://localhost:8000 and opens it. The page works
+in any browser: it talks to the bridge over a WebSocket, and the bridge
+holds the serial port. The message formats are in the bridge's docstring.
+
+- The bridge uses the first serial port whose USB vendor ID is Espressif's
+  (0x303A). With more than one Espressif board plugged in, pick one with
+  `mise run bridge -- --port /dev/ttyACM1`.
+- An unplugged XIAO ends the run. The bridge retries the port every second
+  and picks it up again when it comes back.
+- The serial reader handles the bytes it already read before it reports a
+  failed read. A device's last line before it drops off the bus would
+  otherwise be lost.
+
+## Bridge tests
+
+The tests run the real bridge against a fake firmware on a pseudo-terminal,
+so pyserial opens a real tty. The fake mimics the firmware's commands,
+10 Hz status and 2 s timeout, but none of its other logic. One test drives
+the real page in headless Chromium through Playwright.
+
+On conda-forge, `playwright` is only the driver CLI; the Python module is
+`playwright-python`. Each Playwright release expects one Chromium build,
+so the version is pinned in `pixi.toml`. `mise run test:bridge` runs
+`playwright install chromium-headless-shell` first: it downloads the build
+once and is a no-op after that.

@@ -56,8 +56,7 @@
 <main>
     <header>
         <h1>Spin coater</h1>
-        <span id="conn" class="muted">not connected</span>
-        <button id="connect">Connect</button>
+        <span id="conn" class="warn">connecting to bridge...</span>
     </header>
 
     <section>
@@ -97,21 +96,18 @@
 </main>
 
 <script>
-// Talks to the firmware over USB serial (Web Serial API, Chrome or Edge).
-// Commands: "t <percent>" run, "s" stop, "p" hand control to the knob.
-// The firmware stops the motor if the host says nothing for 2 s, so while
-// running this page resends the setpoint. It does so in reply to the
-// firmware's 10 Hz status lines rather than from a timer, because browsers
-// slow timers in background tabs.
+// Thin view of the USB bridge (bridge/spin_bridge.py), which serves this
+// page, holds the serial port, runs the stop timer and keeps the firmware
+// alive. Messages are JSON over the WebSocket at /ws:
+//   to bridge:   {cmd: "run", speed, secs} | {cmd: "speed", speed}
+//                | {cmd: "stop"} | {cmd: "knob"}
+//   from bridge: {type: "state", port, dev, running, speed, left}
+//                | {type: "log", text}
+// "dev" holds the firmware's latest status fields; throttles are permille.
 
-const KEEPALIVE_MS = 400;
 const $ = (id) => document.getElementById(id);
-
-let port = null, reader = null, writer = null;
-let running = false;      // host wants the motor at the slider speed
-let deadline = 0;         // ms timestamp to stop at, 0 = none
-let lastSent = 0;
-let runStarted = 0;
+let ws = null;
+let synced = false;  // slider taken from the bridge since (re)connecting
 
 function log(msg) {
     const el = $("log");
@@ -119,163 +115,80 @@ function log(msg) {
     el.scrollTop = el.scrollHeight;
 }
 
-function send(line) {
-    if (!writer) return;
-    lastSent = Date.now();
-    writer.write(new TextEncoder().encode(line + "\n")).catch((e) => log("write: " + e));
+function send(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 
 function speed() { return Number($("speed").value); }
 
-function setSpeed(v, from) {
+function setSlider(v) {
+    $("speed").value = v;
+    $("speedNum").value = v;
+}
+
+function onSpeedInput(v) {
     v = Math.min(100, Math.max(0, Number(v) || 0));
-    if (from !== "range") $("speed").value = v;
-    if (from !== "num") $("speedNum").value = v;
-    if (running) send("t " + v);
-}
-
-function run() {
-    running = true;
-    runStarted = Date.now();
-    const secs = Number($("secs").value) || 0;
-    deadline = secs > 0 ? Date.now() + secs * 1000 : 0;
-    send("t " + speed());
-}
-
-function stop() {
-    running = false;
-    deadline = 0;
-    $("left").textContent = "";
-    send("s");
-}
-
-function knob() {
-    running = false;
-    deadline = 0;
-    $("left").textContent = "";
-    send("p");
+    setSlider(v);
+    send({ cmd: "speed", speed: v });
 }
 
 const pct = (permille) => (Number(permille) / 10).toFixed(1);
 
-function onStatus(f) {
+function onState(m) {
+    const ok = m.port !== null;
+    for (const id of ["run", "stop", "knob"]) $(id).disabled = !ok;
+    $("conn").textContent = ok ? "XIAO on " + m.port : "XIAO not found; plug it in";
+    $("conn").className = ok ? "muted" : "warn";
+    if (!synced) { setSlider(m.speed); synced = true; }
+    $("left").textContent = m.left === null ? "" : Math.ceil(m.left) + " s left";
+
+    const f = m.dev;
+    if (!f) {
+        $("out").textContent = "--";
+        $("src").innerHTML = "&nbsp;";
+        for (const id of ["tgt", "us", "pot", "oled"]) $(id).textContent = "--";
+        return;
+    }
     $("out").textContent = pct(f.out);
     $("tgt").textContent = pct(f.tgt) + " %";
     $("us").textContent = f.us + " us";
-    $("oled").textContent = f.oled === "1" ? "yes" : "no";
-    const armed = f.arm === "1";
+    $("oled").textContent = f.oled === 1 ? "yes" : "no";
+    const armed = f.arm === 1;
     $("pot").textContent = pct(f.pot) + " %" + (f.src === "pot" && !armed ? " (turn to 0 to use)" : "");
-    $("src").textContent = f.src === "usb" ? "controlled from this page" : "controlled by the knob";
-
-    const now = Date.now();
-    if (!running) return;
-    // The firmware fell back to the knob (host timeout or a reset): end the
-    // run instead of silently spinning the motor back up. Status lines sent
-    // just before the Run command was handled still say "pot", hence the
-    // grace period.
-    if (f.src === "pot" && now - runStarted > 500) {
-        running = false;
-        deadline = 0;
-        $("left").textContent = "";
-        log("firmware returned control to the knob; press Run to resume");
-        return;
-    }
-    if (deadline) {
-        const left = Math.ceil((deadline - now) / 1000);
-        $("left").textContent = left > 0 ? left + " s left" : "";
-        if (now >= deadline) { stop(); log("timer done, stopped"); return; }
-    }
-    if (now - lastSent > KEEPALIVE_MS) send("t " + speed());
+    $("src").textContent = f.src === "usb"
+        ? (m.running ? "running from this page" : "stopped from this page")
+        : "controlled by the knob";
 }
 
-function onLine(line) {
-    if (line.startsWith("S ")) {
-        const f = {};
-        for (const kv of line.slice(2).split(" ")) {
-            const i = kv.indexOf("=");
-            if (i > 0) f[kv.slice(0, i)] = kv.slice(i + 1);
-        }
-        if ("out" in f) onStatus(f);
-    } else if (line) {
-        log(line);
-    }
+function connect() {
+    ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === "state") onState(m);
+        else if (m.type === "log") log(m.text);
+    };
+    ws.onclose = () => {
+        ws = null;
+        synced = false;
+        for (const id of ["run", "stop", "knob"]) $(id).disabled = true;
+        $("conn").textContent = "bridge not running; start it with: mise run bridge";
+        $("conn").className = "warn";
+        $("out").textContent = "--";
+        setTimeout(connect, 1000);
+    };
 }
 
-async function readLoop() {
-    const dec = new TextDecoder();
-    let buf = "";
-    try {
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
-            let i;
-            while ((i = buf.indexOf("\n")) >= 0) {
-                onLine(buf.slice(0, i).trim());
-                buf = buf.slice(i + 1);
-            }
-            if (buf.length > 1000) buf = "";
-        }
-    } catch (e) {
-        log("read: " + e);
-    }
-}
-
-function setConnected(on) {
-    for (const id of ["run", "stop", "knob"]) $(id).disabled = !on;
-    $("connect").textContent = on ? "Disconnect" : "Connect";
-    $("conn").textContent = on ? "connected" : "not connected";
-    if (!on) { $("out").textContent = "--"; $("src").innerHTML = "&nbsp;"; running = false; }
-}
-
-async function connect() {
-    if (!("serial" in navigator)) {
-        log("This browser has no Web Serial. Use Chrome or Edge.");
-        return;
-    }
-    try {
-        // 0x303a is Espressif's USB vendor ID (the C3's built-in USB port).
-        port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
-        await port.open({ baudRate: 115200 });
-    } catch (e) {
-        log("open: " + e);
-        port = null;
-        return;
-    }
-    writer = port.writable.getWriter();
-    reader = port.readable.getReader();
-    setConnected(true);
-    log("connected");
-    await readLoop();
-    await disconnect();
-}
-
-async function disconnect() {
-    if (!port) return;
-    const p = port;
-    port = null;
-    try { if (writer) { await writer.write(new TextEncoder().encode("s\n")); } } catch (e) {}
-    try { if (reader) await reader.cancel(); } catch (e) {}
-    try { if (reader) reader.releaseLock(); } catch (e) {}
-    try { if (writer) writer.releaseLock(); } catch (e) {}
-    reader = writer = null;
-    try { await p.close(); } catch (e) {}
-    setConnected(false);
-    log("disconnected");
-}
-
-$("connect").onclick = () => (port ? disconnect() : connect());
-$("run").onclick = run;
-$("stop").onclick = stop;
-$("knob").onclick = knob;
-$("speed").oninput = (e) => setSpeed(e.target.value, "range");
-$("speedNum").onchange = (e) => setSpeed(e.target.value, "num");
+$("run").onclick = () => send({ cmd: "run", speed: speed(), secs: Number($("secs").value) || 0 });
+$("stop").onclick = () => send({ cmd: "stop" });
+$("knob").onclick = () => send({ cmd: "knob" });
+$("speed").oninput = (e) => onSpeedInput(e.target.value);
+$("speedNum").onchange = (e) => onSpeedInput(e.target.value);
 document.addEventListener("keydown", (e) => {
     // Escape stops the motor from anywhere on the page. (Not Space: that
     // would also click a focused Run button.)
-    if (e.key === "Escape" && port) stop();
+    if (e.key === "Escape") send({ cmd: "stop" });
 });
-window.addEventListener("beforeunload", () => send("s"));
+connect();
 </script>
 </body>
 </html>

@@ -5,7 +5,9 @@
 ```mermaid
 flowchart LR
     subgraph Laptop
-        page[web/index.html<br>Web Serial]
+        page[web/index.html<br>any browser]
+        bridge[bridge/spin_bridge.py<br>Runner: speed, timer, keepalive]
+        page <-- "WebSocket /ws, JSON" --> bridge
     end
     subgraph XIAO ESP32-C3 firmware
         usb[USB Serial/JTAG]
@@ -17,20 +19,20 @@ flowchart LR
         wdt[TIMG0 watchdog]
     end
     pot((Pot)) --> adc --> ctl
-    page -- "t / s / p / ?" --> usb --> lines --> ctl
-    ctl -- "S status 10 Hz" --> usb --> page
+    bridge -- "t / s / p, pyserial" --> usb --> lines --> ctl
+    ctl -- "S status 10 Hz" --> usb --> bridge
     ctl --> ledc --> esc[ESC] --> motor((BLDC motor))
     ctl --> oled --> display((OLED))
     wdt -. resets on stall .-> ctl
 ```
 
-`lines` and `ctl` are the host-tested `spin-logic` crate; the rest is
-`firmware/src/main.rs`.
+`lines` and `ctl` are the host-tested `spin-logic` crate; the rest of the
+firmware is `firmware/src/main.rs`.
 
 ## Who drives the motor (example session)
 
-Knob left up at power-on, then zeroed and used. Later the page runs the
-motor and the laptop goes silent.
+Knob left up at power-on, then zeroed and used. Later the page starts a run
+through the bridge, and then the bridge goes silent (the laptop sleeps).
 
 ```mermaid
 gantt

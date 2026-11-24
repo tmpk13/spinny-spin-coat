@@ -1,0 +1,16 @@
+[workspace]
+name = "spinny-spin-coat"
+description = "USB bridge between the spin coater firmware and its web page"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.13.*"
+aiohttp = ">=3.12"
+pyserial = ">=3.5"
+# Tests only.
+pytest = ">=8"
+pytest-aiohttp = ">=1.1"
+# Python bindings (conda-forge's `playwright` is only the driver CLI). Each
+# release expects one Chromium build, so keep this pinned.
+playwright-python = "1.64.*"
