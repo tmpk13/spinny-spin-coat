@@ -1,0 +1,36 @@
+# Rust itself is pinned by firmware/rust-toolchain.toml (rustup).
+[tools]
+bun = "1.3.3"
+"github:esp-rs/espflash" = { version = "4.3.0", asset_pattern = "espflash-x86_64-unknown-linux-gnu.zip" }
+
+[tasks.build]
+description = "Build the firmware (release, optimized for size)"
+dir = "firmware"
+run = "cargo build --release"
+
+[tasks.flash]
+description = "Build, flash the XIAO over USB, then show its serial output"
+dir = "firmware"
+run = "cargo run --release"
+
+[tasks.monitor]
+description = "Show the XIAO's serial output (status lines, panics)"
+run = "espflash monitor --chip esp32c3"
+
+[tasks.web]
+description = "Open the controller page (needs Chrome or Edge for Web Serial)"
+run = "xdg-open web/index.html"
+
+[tasks."test:logic"]
+description = "Unit tests of the control logic, on the host"
+dir = "logic"
+run = "cargo test -q"
+
+[tasks."test:web"]
+description = "Headless-browser test of the controller page against a fake port"
+dir = "web"
+run = ["bun install --silent", "bun test.js"]
+
+[tasks.test]
+description = "All tests"
+depends = ["test:logic", "test:web"]

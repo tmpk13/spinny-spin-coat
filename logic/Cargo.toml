@@ -1,0 +1,7 @@
+[package]
+name = "spin-logic"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-free control logic for the spin coater: commands, arbitration, ramp, ESC pulse math"
+
+[dependencies]

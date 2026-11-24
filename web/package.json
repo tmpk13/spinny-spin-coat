@@ -1,0 +1,8 @@
+{
+    "name": "spin-coater-web",
+    "private": true,
+    "description": "Browser test of index.html against a fake serial port",
+    "devDependencies": {
+        "playwright-core": "1.64.1"
+    }
+}

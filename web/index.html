@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spin coater</title>
+<style>
+    /* Solarized palette. */
+    :root {
+        --base03: #002b36; --base02: #073642; --base01: #586e75; --base00: #657b83;
+        --base0: #839496; --base1: #93a1a1; --base2: #eee8d5; --base3: #fdf6e3;
+        --yellow: #b58900; --orange: #cb4b16; --red: #dc322f; --blue: #268bd2;
+        --cyan: #2aa198; --green: #859900;
+        --bg: var(--base3); --panel: var(--base2); --fg: var(--base00);
+        --strong: var(--base01); --muted: var(--base1);
+    }
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: var(--base03); --panel: var(--base02); --fg: var(--base0);
+            --strong: var(--base1); --muted: var(--base01);
+        }
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0; padding: 1rem; background: var(--bg); color: var(--fg);
+        font: 1rem/1.4 system-ui, sans-serif;
+    }
+    main { max-width: 32rem; margin: 0 auto; display: flex; flex-direction: column; gap: 1rem; }
+    section { background: var(--panel); border-radius: 0.5em; padding: 1em; }
+    h1 { font-size: 1.3rem; margin: 0; color: var(--strong); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 1em; flex-wrap: wrap; }
+    button {
+        font: inherit; padding: 0.6em 1.2em; border: none; border-radius: 0.4em;
+        background: var(--blue); color: var(--base3); cursor: pointer;
+    }
+    button:disabled { opacity: 0.4; cursor: default; }
+    #stop { background: var(--red); font-size: 1.4rem; flex: 2; }
+    #run { background: var(--green); flex: 1; }
+    #knob { background: var(--base01); flex: 1; }
+    .row { display: flex; gap: 0.6em; align-items: center; flex-wrap: wrap; }
+    .big { font-size: 3.5rem; font-weight: 600; color: var(--strong); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); }
+    .warn { color: var(--orange); }
+    input[type=range] { flex: 1; min-width: 10em; accent-color: var(--cyan); }
+    input[type=number] {
+        width: 5em; font: inherit; padding: 0.3em; border-radius: 0.3em;
+        border: 0.0625em solid var(--muted); background: var(--bg); color: var(--fg);
+    }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 0.2em 1em; margin: 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; font-variant-numeric: tabular-nums; }
+    #log { font: 0.85rem monospace; white-space: pre-wrap; max-height: 8em; overflow-y: auto; margin: 0; }
+</style>
+</head>
+<body>
+<main>
+    <header>
+        <h1>Spin coater</h1>
+        <span id="conn" class="muted">not connected</span>
+        <button id="connect">Connect</button>
+    </header>
+
+    <section>
+        <div class="big"><span id="out">--</span> %</div>
+        <div id="src" class="muted">&nbsp;</div>
+    </section>
+
+    <section class="row">
+        <label for="speed">Speed</label>
+        <input id="speed" type="range" min="0" max="100" step="0.5" value="20">
+        <input id="speedNum" type="number" min="0" max="100" step="0.5" value="20"> %
+    </section>
+
+    <section class="row">
+        <label for="secs">Stop after</label>
+        <input id="secs" type="number" min="0" step="1" value="30"> s
+        <span class="muted">(0 = run until Stop)</span>
+        <span id="left" class="warn"></span>
+    </section>
+
+    <section class="row">
+        <button id="run" disabled>Run</button>
+        <button id="stop" disabled>Stop (Esc)</button>
+        <button id="knob" disabled>Knob</button>
+    </section>
+
+    <section>
+        <dl>
+            <dt>Target</dt><dd id="tgt">--</dd>
+            <dt>Pulse</dt><dd id="us">--</dd>
+            <dt>Knob</dt><dd id="pot">--</dd>
+            <dt>OLED</dt><dd id="oled">--</dd>
+        </dl>
+    </section>
+
+    <section><pre id="log"></pre></section>
+</main>
+
+<script>
+// Talks to the firmware over USB serial (Web Serial API, Chrome or Edge).
+// Commands: "t <percent>" run, "s" stop, "p" hand control to the knob.
+// The firmware stops the motor if the host says nothing for 2 s, so while
+// running this page resends the setpoint. It does so in reply to the
+// firmware's 10 Hz status lines rather than from a timer, because browsers
+// slow timers in background tabs.
+
+const KEEPALIVE_MS = 400;
+const $ = (id) => document.getElementById(id);
+
+let port = null, reader = null, writer = null;
+let running = false;      // host wants the motor at the slider speed
+let deadline = 0;         // ms timestamp to stop at, 0 = none
+let lastSent = 0;
+let runStarted = 0;
+
+function log(msg) {
+    const el = $("log");
+    el.textContent += msg + "\n";
+    el.scrollTop = el.scrollHeight;
+}
+
+function send(line) {
+    if (!writer) return;
+    lastSent = Date.now();
+    writer.write(new TextEncoder().encode(line + "\n")).catch((e) => log("write: " + e));
+}
+
+function speed() { return Number($("speed").value); }
+
+function setSpeed(v, from) {
+    v = Math.min(100, Math.max(0, Number(v) || 0));
+    if (from !== "range") $("speed").value = v;
+    if (from !== "num") $("speedNum").value = v;
+    if (running) send("t " + v);
+}
+
+function run() {
+    running = true;
+    runStarted = Date.now();
+    const secs = Number($("secs").value) || 0;
+    deadline = secs > 0 ? Date.now() + secs * 1000 : 0;
+    send("t " + speed());
+}
+
+function stop() {
+    running = false;
+    deadline = 0;
+    $("left").textContent = "";
+    send("s");
+}
+
+function knob() {
+    running = false;
+    deadline = 0;
+    $("left").textContent = "";
+    send("p");
+}
+
+const pct = (permille) => (Number(permille) / 10).toFixed(1);
+
+function onStatus(f) {
+    $("out").textContent = pct(f.out);
+    $("tgt").textContent = pct(f.tgt) + " %";
+    $("us").textContent = f.us + " us";
+    $("oled").textContent = f.oled === "1" ? "yes" : "no";
+    const armed = f.arm === "1";
+    $("pot").textContent = pct(f.pot) + " %" + (f.src === "pot" && !armed ? " (turn to 0 to use)" : "");
+    $("src").textContent = f.src === "usb" ? "controlled from this page" : "controlled by the knob";
+
+    const now = Date.now();
+    if (!running) return;
+    // The firmware fell back to the knob (host timeout or a reset): end the
+    // run instead of silently spinning the motor back up. Status lines sent
+    // just before the Run command was handled still say "pot", hence the
+    // grace period.
+    if (f.src === "pot" && now - runStarted > 500) {
+        running = false;
+        deadline = 0;
+        $("left").textContent = "";
+        log("firmware returned control to the knob; press Run to resume");
+        return;
+    }
+    if (deadline) {
+        const left = Math.ceil((deadline - now) / 1000);
+        $("left").textContent = left > 0 ? left + " s left" : "";
+        if (now >= deadline) { stop(); log("timer done, stopped"); return; }
+    }
+    if (now - lastSent > KEEPALIVE_MS) send("t " + speed());
+}
+
+function onLine(line) {
+    if (line.startsWith("S ")) {
+        const f = {};
+        for (const kv of line.slice(2).split(" ")) {
+            const i = kv.indexOf("=");
+            if (i > 0) f[kv.slice(0, i)] = kv.slice(i + 1);
+        }
+        if ("out" in f) onStatus(f);
+    } else if (line) {
+        log(line);
+    }
+}
+
+async function readLoop() {
+    const dec = new TextDecoder();
+    let buf = "";
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let i;
+            while ((i = buf.indexOf("\n")) >= 0) {
+                onLine(buf.slice(0, i).trim());
+                buf = buf.slice(i + 1);
+            }
+            if (buf.length > 1000) buf = "";
+        }
+    } catch (e) {
+        log("read: " + e);
+    }
+}
+
+function setConnected(on) {
+    for (const id of ["run", "stop", "knob"]) $(id).disabled = !on;
+    $("connect").textContent = on ? "Disconnect" : "Connect";
+    $("conn").textContent = on ? "connected" : "not connected";
+    if (!on) { $("out").textContent = "--"; $("src").innerHTML = "&nbsp;"; running = false; }
+}
+
+async function connect() {
+    if (!("serial" in navigator)) {
+        log("This browser has no Web Serial. Use Chrome or Edge.");
+        return;
+    }
+    try {
+        // 0x303a is Espressif's USB vendor ID (the C3's built-in USB port).
+        port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
+        await port.open({ baudRate: 115200 });
+    } catch (e) {
+        log("open: " + e);
+        port = null;
+        return;
+    }
+    writer = port.writable.getWriter();
+    reader = port.readable.getReader();
+    setConnected(true);
+    log("connected");
+    await readLoop();
+    await disconnect();
+}
+
+async function disconnect() {
+    if (!port) return;
+    const p = port;
+    port = null;
+    try { if (writer) { await writer.write(new TextEncoder().encode("s\n")); } } catch (e) {}
+    try { if (reader) await reader.cancel(); } catch (e) {}
+    try { if (reader) reader.releaseLock(); } catch (e) {}
+    try { if (writer) writer.releaseLock(); } catch (e) {}
+    reader = writer = null;
+    try { await p.close(); } catch (e) {}
+    setConnected(false);
+    log("disconnected");
+}
+
+$("connect").onclick = () => (port ? disconnect() : connect());
+$("run").onclick = run;
+$("stop").onclick = stop;
+$("knob").onclick = knob;
+$("speed").oninput = (e) => setSpeed(e.target.value, "range");
+$("speedNum").onchange = (e) => setSpeed(e.target.value, "num");
+document.addEventListener("keydown", (e) => {
+    // Escape stops the motor from anywhere on the page. (Not Space: that
+    // would also click a focused Run button.)
+    if (e.key === "Escape" && port) stop();
+});
+window.addEventListener("beforeunload", () => send("s"));
+</script>
+</body>
+</html>
