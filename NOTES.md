@@ -24,6 +24,15 @@ A0 is GPIO2, a strapping pin on the ESP32-C3, sampled at reset. A pot
 turned to zero would hold it low at boot. GPIO3 is an ADC1 channel with no
 boot role.
 
+### A pot that reads backwards
+
+`mise run flash --pot-reversed` (cargo feature `pot-reversed`) flips the
+reading for a pot whose 3V3 and GND ends are swapped. The ADC saturates
+near 2.5 V (see `POT_RAW_FULL` in `logic/src/lib.rs`), so a reversed pot
+reads zero over its first quarter turn and the full range over the rest.
+Swapping the pot's end wires instead keeps the dead zone at the top of the
+knob, where it does no harm.
+
 ## Serial protocol
 
 The XIAO's USB-C port is the chip's built-in USB Serial/JTAG (shows up as

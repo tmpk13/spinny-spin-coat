@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "XIAO ESP32-C3 spin coater: ESC on D10, optional pot and SSD1306 OLED, USB serial control"
 
+[features]
+# The pot reads full at the knob's zero end: flip its reading.
+pot-reversed = []
+
 [dependencies]
 spin-logic = { path = "../logic" }
 esp-hal = { version = "1.2.2", features = ["esp32c3", "unstable"] }

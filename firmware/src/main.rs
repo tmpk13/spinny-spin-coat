@@ -61,6 +61,9 @@ const OLED_PROBE_MS: u64 = 2000;
 const POT_SAMPLES: u32 = 16;
 /// GPIO number of the pot input; must match the pin passed to the ADC.
 const POT_GPIO: usize = 3;
+/// Whether the pot's voltage falls as the knob turns up (its 3V3 and GND
+/// ends swapped). Set by building with the `pot-reversed` feature.
+const POT_REVERSED: bool = cfg!(feature = "pot-reversed");
 
 type Display<'d> = Ssd1306<
     I2CInterface<I2c<'d, Blocking>>,
@@ -156,7 +159,7 @@ fn main() -> ! {
 
         if now >= next_tick {
             next_tick = now + TICK_MS;
-            let pot = pot_from_raw(read_pot(&mut adc, &mut pot_pin));
+            let pot = pot_from_raw(read_pot(&mut adc, &mut pot_pin), POT_REVERSED);
             let out = ctl.update(now, pot);
             esc.set_duty_hw(duty_counts(pulse_us(out)));
         }

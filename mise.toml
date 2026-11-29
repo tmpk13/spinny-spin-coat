@@ -5,14 +5,16 @@ pixi = "0.66.0"
 "github:esp-rs/espflash" = { version = "4.3.0", asset_pattern = "espflash-x86_64-unknown-linux-gnu.zip" }
 
 [tasks.build]
-description = "Build the firmware (release, optimized for size)"
+description = "Build the firmware (release, optimized for size); --pot-reversed flips the pot"
 dir = "firmware"
-run = "cargo build --release"
+usage = 'flag "--pot-reversed" help="Flip the pot reading, for a pot wired with its ends swapped"'
+run = "cargo build --release{% if usage.pot_reversed %} --features pot-reversed{% endif %}"
 
 [tasks.flash]
-description = "Build, flash the XIAO over USB, then show its serial output"
+description = "Build, flash the XIAO over USB, then show its serial output; --pot-reversed flips the pot"
 dir = "firmware"
-run = "cargo run --release"
+usage = 'flag "--pot-reversed" help="Flip the pot reading, for a pot wired with its ends swapped"'
+run = "cargo run --release{% if usage.pot_reversed %} --features pot-reversed{% endif %}"
 
 [tasks.monitor]
 description = "Show the XIAO's serial output (status lines, panics)"

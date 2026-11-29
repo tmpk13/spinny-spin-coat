@@ -107,15 +107,22 @@ fn parse_percent(s: &str) -> Option<u16> {
     Some((v * 10.0 + 0.5) as u16)
 }
 
-/// Map a raw 12-bit ADC reading of the pot to permille.
-pub fn pot_from_raw(raw: u16) -> u16 {
-    if raw <= POT_RAW_ZERO {
+/// Map a raw 12-bit ADC reading of the pot to permille. `reversed` is for a
+/// pot whose wiper voltage falls as the knob turns up (its ends wired the
+/// other way round): the knob position is then the complement.
+pub fn pot_from_raw(raw: u16, reversed: bool) -> u16 {
+    let pos = if raw <= POT_RAW_ZERO {
         0
     } else if raw >= POT_RAW_FULL {
         FULL
     } else {
         let span = (POT_RAW_FULL - POT_RAW_ZERO) as u32;
         ((raw - POT_RAW_ZERO) as u32 * FULL as u32 / span) as u16
+    };
+    if reversed {
+        FULL - pos
+    } else {
+        pos
     }
 }
 
@@ -376,12 +383,24 @@ mod tests {
 
     #[test]
     fn pot_mapping_has_deadband_and_saturates() {
-        assert_eq!(pot_from_raw(0), 0);
-        assert_eq!(pot_from_raw(POT_RAW_ZERO), 0);
-        assert_eq!(pot_from_raw(POT_RAW_FULL), FULL);
-        assert_eq!(pot_from_raw(4095), FULL);
-        let mid = pot_from_raw((POT_RAW_ZERO + POT_RAW_FULL) / 2);
+        assert_eq!(pot_from_raw(0, false), 0);
+        assert_eq!(pot_from_raw(POT_RAW_ZERO, false), 0);
+        assert_eq!(pot_from_raw(POT_RAW_FULL, false), FULL);
+        assert_eq!(pot_from_raw(4095, false), FULL);
+        let mid = pot_from_raw((POT_RAW_ZERO + POT_RAW_FULL) / 2, false);
         assert!((499..=501).contains(&mid), "{mid}");
+    }
+
+    #[test]
+    fn reversed_pot_reads_high_voltage_as_zero() {
+        assert_eq!(pot_from_raw(4095, true), 0);
+        assert_eq!(pot_from_raw(POT_RAW_FULL, true), 0);
+        assert!(pot_from_raw(4095, true) <= POT_ARM_MAX);
+        assert_eq!(pot_from_raw(POT_RAW_ZERO, true), FULL);
+        assert_eq!(pot_from_raw(0, true), FULL);
+        for raw in (0..=4095).step_by(97) {
+            assert_eq!(pot_from_raw(raw, true), FULL - pot_from_raw(raw, false), "{raw}");
+        }
     }
 
     #[test]
