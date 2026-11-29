@@ -110,7 +110,11 @@ motor runs open loop.
 
 - At 11 dB attenuation the ESP32-C3 ADC saturates near 2.5 V, so a pot
   across 3.3 V reaches 100 % at about 3/4 of its travel. To use the whole
-  travel with a 10 k pot, put about 3.3 k between its top end and 3V3.
+  travel with a 10 k pot, put 2.2 k between its top end (the end on 3V3)
+  and 3V3; full then arrives at about 95 % of the travel. Not 3.3 k: the
+  internal pull-down (below) loads the wiper, so with 3.3 k a 10 k pot tops
+  out near 2.35 V and never reads 100 %. 2.2 k still reaches full with a pot
+  20 % under its marked value (8 k: full at 98 % of travel).
 - esp-hal's `AdcConfig::enable_pin` clears the pad's pull resistors. The
   firmware turns the pull-down back on through IO_MUX, so with no pot
   fitted the input reads 0 (knob at zero) instead of floating and driving
