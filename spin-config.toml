@@ -1,0 +1,47 @@
+# Spin coater settings. `mise run flash` (and `mise run build`) bake them
+# into the firmware; reflash after editing. Leave a key out to keep its
+# default (the value shown). Times are seconds or "m:ss" strings.
+
+# The pot reads full at the knob's zero end (its 3V3 and GND ends swapped).
+# `mise run flash --pot-reversed` sets this for one build.
+pot_reversed = false
+
+[speed]
+# Percent per tap of speed + or -.
+step = 1
+# Percent per double tap, and per repeat while a button is held.
+double_tap = 5
+# A triple tap of speed - sets this percent (a triple tap of + sets 100).
+triple_tap_low = 10
+
+[time]
+# The run-default-time button runs this long.
+# `mise run flash --default-time 3:00` overrides it for one build.
+default_run = "5:00"
+# Per tap of time + or -.
+step = "0:15"
+# Per double tap, and per repeat while a button is held.
+double_tap = "1:00"
+# A run started with no time set stops after this. Up to "999:59".
+continuous_max = "15:00"
+
+[buttons]
+# A press this soon (ms) after the previous press of the same button
+# makes a double or triple tap.
+double_tap_ms = 600
+# Holding speed or time +/- this long starts repeating the double-tap step,
+# once per hold_repeat_ms; after hold_fast_after_ms of holding, once per
+# hold_fast_repeat_ms; after hold_faster_after_ms, once per
+# hold_faster_repeat_ms. All times from the start of the press.
+hold_delay_ms = 2000
+hold_repeat_ms = 1000
+hold_fast_after_ms = 6000
+hold_fast_repeat_ms = 500
+hold_faster_after_ms = 16000
+hold_faster_repeat_ms = 250
+
+[displays]
+# I2C addresses of the two SSD1306 OLEDs on the shared bus. Most modules
+# ship at 0x3C; moving the address resistor on the back selects 0x3D.
+speed_address = 0x3C
+time_address = 0x3D

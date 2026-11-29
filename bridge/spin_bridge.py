@@ -9,7 +9,7 @@ command while the host holds control). When the last page disconnects the
 bridge stops the motor, so nothing keeps spinning with no page to stop it.
 
 Serial protocol (firmware side): the host sends `t <percent>`, `s` (stop),
-`p` (back to the knob); the device sends `S key=value ...` status lines at
+`p` (back to the knob and buttons); the device sends `S key=value ...` status lines at
 10 Hz and `E ...` error lines.
 
 WebSocket protocol (page side), JSON messages:
@@ -45,7 +45,7 @@ KEEPALIVE_S = 0.4
 # How often the bridge checks the stop timer and keepalive.
 TICK_S = 0.1
 # Status lines sent before the device handled a run command still say
-# src=pot; only a src=pot this long after the run started means the
+# src=local; only a src=local this long after the run started means the
 # firmware took control back.
 FALLBACK_GRACE_S = 0.5
 # Longest run timer accepted.
@@ -143,12 +143,13 @@ class Runner:
         return [], None
 
     def on_status(self, fields: dict[str, int | str], now: float) -> str | None:
-        """End the run if the firmware gave control back to the knob (host
-        timeout or a reset); keepalives would otherwise silently spin the
-        motor back up. Returns a note for the log, if any."""
-        if self.running and fields.get("src") == "pot" and now - self.started > FALLBACK_GRACE_S:
+        """End the run if the firmware gave control back to the knob and
+        buttons (host timeout, a reset, or someone used them); keepalives
+        would otherwise silently spin the motor back up. Returns a note for
+        the log, if any."""
+        if self.running and fields.get("src") != "usb" and now - self.started > FALLBACK_GRACE_S:
             self._end()
-            return "firmware returned control to the knob; press Run to resume"
+            return "control went back to the knob and buttons; press Run to resume"
         return None
 
 

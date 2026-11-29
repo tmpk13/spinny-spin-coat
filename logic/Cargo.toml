@@ -5,3 +5,8 @@ edition = "2021"
 description = "Hardware-free control logic for the spin coater: commands, arbitration, ramp, ESC pulse math"
 
 [dependencies]
+toml = { version = "0.8", optional = true }
+
+[features]
+# Read a Config from TOML text (std; used by the firmware's build script).
+config-toml = ["dep:toml"]

@@ -2,10 +2,11 @@
 name = "spinny-spin-coat"
 version = "0.1.0"
 edition = "2021"
-description = "XIAO ESP32-C3 spin coater: ESC on D10, optional pot and SSD1306 OLED, USB serial control"
+description = "XIAO ESP32-C3 spin coater: ESC on D10, optional pot, buttons and two SSD1306 OLEDs, USB serial control"
 
 [features]
-# The pot reads full at the knob's zero end: flip its reading.
+# The pot reads full at the knob's zero end: flip its reading. Same as
+# `pot_reversed = true` in spin-config.toml.
 pot-reversed = []
 
 [dependencies]
@@ -27,6 +28,11 @@ nb = "1.1"
 ssd1306 = "0.10"
 display-interface = "0.5"
 embedded-graphics = "0.8.2"
+embedded-hal-bus = "0.3"
+
+[build-dependencies]
+# The build script reads spin-config.toml through the logic crate's parser.
+spin-logic = { path = "../logic", features = ["config-toml"] }
 
 [profile.release]
 opt-level = "s"

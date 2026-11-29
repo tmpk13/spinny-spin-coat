@@ -3,20 +3,22 @@
 //! Throttle is carried everywhere as permille (0..=1000, so 425 = 42.5 %),
 //! which keeps the math in integers and gives 0.1 % steps.
 //!
-//! Two sources can command the motor:
-//! - the potentiometer (the default at boot), and
-//! - the USB host, which takes control with any command.
-//!
-//! Safety rules:
-//! - The pot must be turned down to near zero before it may drive the
-//!   motor ("arming"), both at boot and whenever control returns to it, so a
-//!   knob left at full never starts the motor by surprise.
-//! - While the host holds control it must keep talking; after
-//!   `USB_TIMEOUT_MS` of silence control returns to the (disarmed) pot,
-//!   which stops the motor.
-//! - Output rises at most `RAMP_UP_PER_S` but drops at once.
+//! Modules: `control` decides what the motor does, `buttons` turns raw
+//! button readings into taps and repeats, `config` holds the build-time
+//! settings. This file has the host protocol, the pot and ESC math, and
+//! small text helpers.
 
 #![no_std]
+
+mod buttons;
+mod config;
+mod control;
+
+pub use buttons::{Button, ButtonInput, Press, DEBOUNCE_MS};
+pub use config::{parse_duration_ms, Config, MAX_TIME_MS};
+pub use control::{
+    Controller, Source, Status, POT_ARM_MAX, POT_MOVE, RAMP_UP_PER_S, USB_TIMEOUT_MS,
+};
 
 use core::fmt;
 
@@ -32,37 +34,12 @@ pub const FRAME_HZ: u32 = 50;
 /// Resolution of the PWM timer that generates the pulses.
 pub const DUTY_BITS: u32 = 14;
 
-/// Fastest allowed rise of the output, in permille per second (0 to full
-/// in one second). Decreases are not limited.
-pub const RAMP_UP_PER_S: u64 = 1000;
-
-/// While the host holds control it must send a command at least this often.
-pub const USB_TIMEOUT_MS: u64 = 2000;
-
-/// The pot arms once it reads at or below this, in permille.
-pub const POT_ARM_MAX: u16 = 20;
 /// Raw 12-bit ADC counts at or below this read as zero (noise floor).
 pub const POT_RAW_ZERO: u16 = 60;
 /// Raw ADC counts at or above this read as full scale. At 11 dB attenuation
 /// the ESP32-C3 ADC tops out near 2.5 V (ESP32-C3 datasheet, ADC
 /// characteristics), so a pot across 3.3 V reaches full at about 3/4 turn.
 pub const POT_RAW_FULL: u16 = 4000;
-
-/// Who is commanding the motor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    Pot,
-    Usb,
-}
-
-impl Source {
-    pub fn name(self) -> &'static str {
-        match self {
-            Source::Pot => "pot",
-            Source::Usb => "usb",
-        }
-    }
-}
 
 /// A command line from the USB host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,133 +117,47 @@ pub fn duty_counts(pulse_us: u32) -> u32 {
     ((counts + period_us / 2) / period_us) as u32
 }
 
-/// Snapshot of the controller, for the status line and the display.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Status {
-    pub source: Source,
-    /// Throttle the active source asks for, before the ramp.
-    pub target: u16,
-    /// Throttle actually sent to the ESC.
-    pub out: u16,
-    /// Latest pot reading.
-    pub pot: u16,
-    /// Whether the pot has been zeroed and may drive the motor.
-    pub pot_armed: bool,
-}
-
-/// Decides the throttle from the pot, the host's commands and the clock.
-pub struct Controller {
-    source: Source,
-    usb_set: u16,
-    pot_armed: bool,
-    pot: u16,
-    out: u16,
-    last_usb_ms: u64,
-    last_update_ms: u64,
-}
-
-impl Default for Controller {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Controller {
-    pub const fn new() -> Self {
-        Self {
-            source: Source::Pot,
-            usb_set: 0,
-            pot_armed: false,
-            pot: 0,
-            out: 0,
-            last_usb_ms: 0,
-            last_update_ms: 0,
-        }
-    }
-
-    /// Apply a host command received at `now_ms`.
-    pub fn command(&mut self, cmd: Command, now_ms: u64) {
-        self.last_usb_ms = now_ms;
-        match cmd {
-            Command::Throttle(v) => {
-                self.source = Source::Usb;
-                self.usb_set = v.min(FULL);
-            }
-            Command::Stop => {
-                self.source = Source::Usb;
-                self.usb_set = 0;
-            }
-            Command::Pot => self.hand_to_pot(),
-            Command::Status => {}
-        }
-    }
-
-    fn hand_to_pot(&mut self) {
-        self.source = Source::Pot;
-        self.usb_set = 0;
-        self.pot_armed = false;
-    }
-
-    /// Advance to `now_ms` with the latest pot reading (permille) and
-    /// return the throttle to send to the ESC.
-    pub fn update(&mut self, now_ms: u64, pot: u16) -> u16 {
-        self.pot = pot.min(FULL);
-        if self.source == Source::Usb && now_ms.saturating_sub(self.last_usb_ms) > USB_TIMEOUT_MS
-        {
-            self.hand_to_pot();
-        }
-        if self.source == Source::Pot && self.pot <= POT_ARM_MAX {
-            self.pot_armed = true;
-        }
-
-        let target = self.target();
-        let dt_ms = now_ms.saturating_sub(self.last_update_ms);
-        self.last_update_ms = now_ms;
-        if target <= self.out {
-            self.out = target;
-        } else {
-            let step = RAMP_UP_PER_S * dt_ms / 1000;
-            self.out = (self.out as u64 + step).min(target as u64) as u16;
-        }
-        self.out
-    }
-
-    /// Throttle the active source asks for, before the ramp.
-    pub fn target(&self) -> u16 {
-        match self.source {
-            Source::Usb => self.usb_set,
-            Source::Pot if self.pot_armed => self.pot,
-            Source::Pot => 0,
-        }
-    }
-
-    pub fn status(&self) -> Status {
-        Status {
-            source: self.source,
-            target: self.target(),
-            out: self.out,
-            pot: self.pot,
-            pot_armed: self.pot_armed,
-        }
-    }
-}
-
 /// Write the status line the host parses, e.g.
-/// `S src=usb tgt=425 out=300 us=1300 pot=0 arm=1 oled=1`.
-/// Throttle fields are permille.
-pub fn write_status(w: &mut impl fmt::Write, st: &Status, oled: bool) -> fmt::Result {
+/// `S src=local tgt=425 out=300 us=1300 pot=0 arm=1 set=425 run=1 timer=1
+/// left=295 preset=300 oled=1 oled2=0` (one line). Throttle fields are
+/// permille; `left` (time left in a local run) and `preset` (time of the
+/// next local run, 0 = none) are whole seconds, rounded up. `oled` and
+/// `oled2` tell whether the speed and the time display answer.
+pub fn write_status(w: &mut impl fmt::Write, st: &Status, oled: bool, oled2: bool) -> fmt::Result {
     writeln!(
         w,
-        "S src={} tgt={} out={} us={} pot={} arm={} oled={}",
+        "S src={} tgt={} out={} us={} pot={} arm={} set={} run={} timer={} left={} preset={} oled={} oled2={}",
         st.source.name(),
         st.target,
         st.out,
         pulse_us(st.out),
         st.pot,
         st.pot_armed as u8,
+        st.set,
+        st.running as u8,
+        st.timed as u8,
+        ceil_secs(st.left_ms),
+        ceil_secs(st.preset_ms),
         oled as u8,
+        oled2 as u8,
     )
 }
+
+/// Milliseconds as whole seconds, rounded up, so a timer shows 0 only once
+/// it has run out.
+pub fn ceil_secs(ms: u64) -> u64 {
+    ms.div_ceil(1000)
+}
+
+/// Write a time as `m:ss` (minutes not padded, e.g. `4:05`, `120:00`),
+/// rounded up to the second.
+pub fn write_mmss(w: &mut impl fmt::Write, ms: u64) -> fmt::Result {
+    let s = ceil_secs(ms);
+    write!(w, "{}:{:02}", s / 60, s % 60)
+}
+
+/// Longest status line `write_status` can produce, newline included.
+pub const STATUS_LINE_MAX: usize = 128;
 
 /// Fixed-size text buffer implementing `fmt::Write`; text that does not fit
 /// makes the write fail and is dropped.
@@ -283,7 +174,10 @@ impl<const N: usize> Default for TextBuf<N> {
 
 impl<const N: usize> TextBuf<N> {
     pub const fn new() -> Self {
-        Self { buf: [0; N], len: 0 }
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -376,7 +270,9 @@ mod tests {
 
     #[test]
     fn rejects_bad_commands() {
-        for bad in ["", "t", "t 101", "t -1", "t nan", "t inf", "t x", "s 1", "x", "T 5"] {
+        for bad in [
+            "", "t", "t 101", "t -1", "t nan", "t inf", "t x", "s 1", "x", "T 5",
+        ] {
             assert_eq!(parse_command(bad), None, "{bad:?}");
         }
     }
@@ -399,7 +295,11 @@ mod tests {
         assert_eq!(pot_from_raw(POT_RAW_ZERO, true), FULL);
         assert_eq!(pot_from_raw(0, true), FULL);
         for raw in (0..=4095).step_by(97) {
-            assert_eq!(pot_from_raw(raw, true), FULL - pot_from_raw(raw, false), "{raw}");
+            assert_eq!(
+                pot_from_raw(raw, true),
+                FULL - pot_from_raw(raw, false),
+                "{raw}"
+            );
         }
     }
 
@@ -415,90 +315,51 @@ mod tests {
         assert_eq!(duty_counts(20_000), 1 << DUTY_BITS);
     }
 
-    /// Run the controller in 10 ms ticks from `t0` until `t1`.
-    fn run(c: &mut Controller, t0: u64, t1: u64, pot: u16) -> u16 {
-        let mut out = 0;
-        let mut t = t0;
-        while t <= t1 {
-            out = c.update(t, pot);
-            t += 10;
-        }
-        out
-    }
-
-    #[test]
-    fn pot_must_be_zeroed_before_it_drives() {
-        let mut c = Controller::new();
-        // Knob left at 60 % at power-up: motor stays off.
-        assert_eq!(run(&mut c, 0, 3000, 600), 0);
-        assert!(!c.status().pot_armed);
-        // Zero it, then turn it up: now it drives.
-        run(&mut c, 3010, 3100, 0);
-        assert!(c.status().pot_armed);
-        assert_eq!(run(&mut c, 3110, 5000, 600), 600);
-    }
-
-    #[test]
-    fn output_ramps_up_and_drops_at_once() {
-        let mut c = Controller::new();
-        c.command(Command::Throttle(1000), 0);
-        c.update(0, 0);
-        assert_eq!(c.update(100, 0), 100);
-        assert_eq!(c.update(600, 0), 600);
-        assert_eq!(c.update(2000, 0), 1000);
-        c.command(Command::Throttle(200), 2000);
-        assert_eq!(c.update(2010, 0), 200);
-        c.command(Command::Stop, 2010);
-        assert_eq!(c.update(2020, 0), 0);
-    }
-
-    #[test]
-    fn host_takes_and_returns_control() {
-        let mut c = Controller::new();
-        run(&mut c, 0, 100, 0);
-        // Pot armed and at 30 %.
-        assert_eq!(run(&mut c, 110, 2000, 300), 300);
-        // Host takes over.
-        c.command(Command::Throttle(500), 2000);
-        assert_eq!(c.status().source, Source::Usb);
-        assert_eq!(run(&mut c, 2010, 2500, 300), 500);
-        // Host hands back: pot is still at 30 %, so it must be zeroed first.
-        c.command(Command::Pot, 2500);
-        assert_eq!(run(&mut c, 2510, 3000, 300), 0);
-        run(&mut c, 3010, 3100, 0);
-        assert_eq!(run(&mut c, 3110, 4000, 300), 300);
-    }
-
-    #[test]
-    fn silent_host_times_out_to_disarmed_pot() {
-        let mut c = Controller::new();
-        c.command(Command::Throttle(500), 0);
-        // Keepalives every second hold control.
-        for k in 1..5u64 {
-            run(&mut c, k * 1000 - 990, k * 1000, 800);
-            c.command(Command::Status, k * 1000);
-        }
-        assert_eq!(c.status().source, Source::Usb);
-        assert_eq!(c.update(4000 + USB_TIMEOUT_MS, 800), 500);
-        // One tick past the timeout: back to the pot, which is at 80 %
-        // and so not armed, so the motor stops.
-        assert_eq!(c.update(4000 + USB_TIMEOUT_MS + 10, 800), 0);
-        assert_eq!(c.status().source, Source::Pot);
-        assert!(!c.status().pot_armed);
-    }
-
     #[test]
     fn status_line_format() {
-        let mut c = Controller::new();
+        let mut c = Controller::new(Config::DEFAULT);
         c.command(Command::Throttle(425), 0);
         c.update(0, 0);
         c.update(300, 7);
-        let mut b = TextBuf::<96>::new();
-        write_status(&mut b, &c.status(), true).unwrap();
+        let mut b = TextBuf::<160>::new();
+        write_status(&mut b, &c.status(), true, false).unwrap();
         assert_eq!(
             b.as_str(),
-            "S src=usb tgt=425 out=300 us=1300 pot=7 arm=0 oled=1\n"
+            "S src=usb tgt=425 out=300 us=1300 pot=7 arm=0 set=0 run=0 timer=0 left=0 preset=0 oled=1 oled2=0\n"
         );
+    }
+
+    #[test]
+    fn status_line_fits_its_buffer_at_the_widest() {
+        let st = Status {
+            source: Source::Local,
+            target: FULL,
+            out: FULL,
+            pot: FULL,
+            pot_armed: true,
+            set: FULL,
+            running: true,
+            timed: true,
+            left_ms: MAX_TIME_MS,
+            preset_ms: MAX_TIME_MS,
+        };
+        let mut b = TextBuf::<STATUS_LINE_MAX>::new();
+        write_status(&mut b, &st, true, true).unwrap();
+    }
+
+    #[test]
+    fn mmss_rounds_up() {
+        for (ms, want) in [
+            (0, "0:00"),
+            (1, "0:01"),
+            (65_000, "1:05"),
+            (64_001, "1:05"),
+            (MAX_TIME_MS, "999:59"),
+        ] {
+            let mut b = TextBuf::<16>::new();
+            write_mmss(&mut b, ms).unwrap();
+            assert_eq!(b.as_str(), want, "{ms}");
+        }
     }
 
     #[test]

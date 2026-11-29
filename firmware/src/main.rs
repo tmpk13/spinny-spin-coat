@@ -3,17 +3,23 @@
 //! Wiring (XIAO pin = ESP32-C3 GPIO):
 //! - D10 = GPIO10: ESC servo signal (50 Hz, 1000-2000 us pulses)
 //! - A1  = GPIO3:  potentiometer wiper, pot ends on 3V3 and GND (optional)
-//! - D4  = GPIO6:  I2C SDA to an SSD1306 128x64 OLED at 0x3C (optional)
+//! - D4  = GPIO6:  I2C SDA to two SSD1306 128x64 OLEDs (optional): speed
+//!   and time, at the addresses set in spin-config.toml
 //! - D5  = GPIO7:  I2C SCL
+//! - Buttons (optional), each to GND, internal pull-ups:
+//!   D2 = GPIO4 stop, D3 = GPIO5 start/stop, D7 = GPIO20 speed +,
+//!   D8 = GPIO8 speed -, D0 = GPIO2 run default time, D9 = GPIO9 time +,
+//!   D6 = GPIO21 time -
 //! - USB-C:        host commands and status (see `spin_logic` for both)
 //!
-//! The motor decisions (who controls it, ramp, timeouts, arming) live in the
-//! `spin-logic` crate; this file only moves values between it and hardware.
+//! The motor decisions (who controls it, ramp, timer, taps, arming) live in
+//! the `spin-logic` crate; this file only moves values between it and
+//! hardware. Settings come from spin-config.toml through `build.rs`.
 
 #![no_std]
 #![no_main]
 
-use core::fmt::Write as _;
+use core::{cell::RefCell, fmt::Write as _};
 
 use embedded_graphics::{
     mono_font::{
@@ -24,10 +30,11 @@ use embedded_graphics::{
     prelude::*,
     text::{Baseline, Text},
 };
+use embedded_hal_bus::i2c::RefCellDevice;
 use esp_backtrace as _;
 use esp_hal::{
     analog::adc::{Adc, AdcConfig, AdcPin, Attenuation},
-    gpio::DriveMode,
+    gpio::{DriveMode, Input, InputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
     ledc::{
         channel::{self, ChannelHW, ChannelIFace},
@@ -42,18 +49,23 @@ use esp_hal::{
     Blocking,
 };
 use spin_logic::{
-    duty_counts, parse_command, pot_from_raw, pulse_us, write_status, Command, Controller,
-    LineReader, Source, Status, TextBuf, FRAME_HZ, USAGE,
+    duty_counts, parse_command, pot_from_raw, pulse_us, write_mmss, write_status, Button,
+    ButtonInput, Command, Config, Controller, LineReader, Source, Status, TextBuf, FRAME_HZ,
+    STATUS_LINE_MAX, USAGE,
 };
 use ssd1306::{mode::BufferedGraphicsMode, prelude::*, I2CDisplayInterface, Ssd1306};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+include!(concat!(env!("OUT_DIR"), "/config.rs"));
+
 /// Pot sampling and motor update period.
 const TICK_MS: u64 = 10;
 /// Status line period on USB.
 const STATUS_MS: u64 = 100;
-/// OLED redraw period; a full redraw takes about 25 ms at 400 kHz.
+/// Redraw period of each OLED; a full redraw takes about 25 ms at 400 kHz.
+/// The time display is drawn half a period after the speed display, so
+/// the loop never blocks for both at once.
 const OLED_MS: u64 = 200;
 /// How often to look for an OLED that is missing or stopped answering.
 const OLED_PROBE_MS: u64 = 2000;
@@ -61,15 +73,55 @@ const OLED_PROBE_MS: u64 = 2000;
 const POT_SAMPLES: u32 = 16;
 /// GPIO number of the pot input; must match the pin passed to the ADC.
 const POT_GPIO: usize = 3;
-/// Whether the pot's voltage falls as the knob turns up (its 3V3 and GND
-/// ends swapped). Set by building with the `pot-reversed` feature.
-const POT_REVERSED: bool = cfg!(feature = "pot-reversed");
 
-type Display<'d> = Ssd1306<
-    I2CInterface<I2c<'d, Blocking>>,
-    DisplaySize128x64,
-    BufferedGraphicsMode<DisplaySize128x64>,
->;
+/// Both OLEDs share the one I2C controller.
+type Bus<'b, 'd> = RefCellDevice<'b, I2c<'d, Blocking>>;
+type Display<'b, 'd> =
+    Ssd1306<I2CInterface<Bus<'b, 'd>>, DisplaySize128x64, BufferedGraphicsMode<DisplaySize128x64>>;
+type DrawResult = Result<(), display_interface::DisplayError>;
+
+/// One OLED, probed at boot and again every `OLED_PROBE_MS` while absent.
+struct Oled<'b, 'd> {
+    display: Display<'b, 'd>,
+    ok: bool,
+    next_ms: u64,
+}
+
+impl<'b, 'd> Oled<'b, 'd> {
+    fn new(bus: &'b RefCell<I2c<'d, Blocking>>, addr: u8, first_ms: u64) -> Self {
+        let mut display = Ssd1306::new(
+            I2CDisplayInterface::new_custom_address(RefCellDevice::new(bus), addr),
+            DisplaySize128x64,
+            DisplayRotation::Rotate0,
+        )
+        .into_buffered_graphics_mode();
+        let ok = display.init().is_ok();
+        Self {
+            display,
+            ok,
+            next_ms: first_ms,
+        }
+    }
+
+    /// Redraw with `draw` when due; a failed redraw marks the OLED absent.
+    fn service(
+        &mut self,
+        now: u64,
+        st: &Status,
+        draw: fn(&mut Display<'b, 'd>, &Status) -> DrawResult,
+    ) {
+        if now < self.next_ms {
+            return;
+        }
+        if !self.ok {
+            self.ok = self.display.init().is_ok();
+        }
+        if self.ok {
+            self.ok = draw(&mut self.display, st).is_ok();
+        }
+        self.next_ms = now + if self.ok { OLED_MS } else { OLED_PROBE_MS };
+    }
+}
 
 /// A panic resets the chip so the ESC stops receiving pulses, instead of
 /// halting with the last pulse width still running.
@@ -118,25 +170,37 @@ fn main() -> ! {
         .gpio(POT_GPIO)
         .modify(|_, w| w.fun_wpd().set_bit());
 
-    let i2c = I2c::new(p.I2C0, I2cConfig::default().with_frequency(Rate::from_khz(400)))
-        .unwrap()
-        .with_sda(p.GPIO6)
-        .with_scl(p.GPIO7);
-    let mut display: Display = Ssd1306::new(
-        I2CDisplayInterface::new(i2c),
-        DisplaySize128x64,
-        DisplayRotation::Rotate0,
+    let i2c = I2c::new(
+        p.I2C0,
+        I2cConfig::default().with_frequency(Rate::from_khz(400)),
     )
-    .into_buffered_graphics_mode();
-    let mut oled_ok = display.init().is_ok();
+    .unwrap()
+    .with_sda(p.GPIO6)
+    .with_scl(p.GPIO7);
+    let bus = RefCell::new(i2c);
+    let mut speed_oled = Oled::new(&bus, CONFIG.speed_display_addr, 0);
+    let mut time_oled = Oled::new(&bus, CONFIG.time_display_addr, OLED_MS / 2);
+
+    // Buttons, in `Button::ALL` order. Each switches its pin to GND; the
+    // pull-up keeps an unfitted button reading released.
+    let pull_up = InputConfig::default().with_pull(Pull::Up);
+    let pins = [
+        Input::new(p.GPIO4, pull_up),  // D2: stop
+        Input::new(p.GPIO5, pull_up),  // D3: start/stop
+        Input::new(p.GPIO20, pull_up), // D7: speed +
+        Input::new(p.GPIO8, pull_up),  // D8: speed -
+        Input::new(p.GPIO2, pull_up),  // D0: run default time
+        Input::new(p.GPIO9, pull_up),  // D9: time + (also the XIAO's BOOT button)
+        Input::new(p.GPIO21, pull_up), // D6: time -
+    ];
+    let mut buttons = [ButtonInput::new(); 7];
 
     let mut usb = UsbSerialJtag::new(p.USB_DEVICE);
     let mut reader = LineReader::new();
-    let mut ctl = Controller::new();
+    let mut ctl = Controller::new(CONFIG);
 
     let mut next_tick = 0;
     let mut next_status = 0;
-    let mut next_oled = 0;
 
     loop {
         wdt.feed();
@@ -150,7 +214,7 @@ fn main() -> ! {
                 Some(cmd) => {
                     ctl.command(cmd, now);
                     if cmd == Command::Status {
-                        send_status(&mut usb, &ctl.status(), oled_ok);
+                        send_status(&mut usb, &ctl.status(), speed_oled.ok, time_oled.ok);
                     }
                 }
                 None => send(&mut usb, USAGE.as_bytes()),
@@ -159,25 +223,24 @@ fn main() -> ! {
 
         if now >= next_tick {
             next_tick = now + TICK_MS;
-            let pot = pot_from_raw(read_pot(&mut adc, &mut pot_pin), POT_REVERSED);
+            for ((b, input), pin) in Button::ALL.iter().zip(&mut buttons).zip(&pins) {
+                if let Some(press) = input.update(now, pin.is_low(), b.repeats(), &CONFIG) {
+                    ctl.button(*b, press, now);
+                }
+            }
+            let pot = pot_from_raw(read_pot(&mut adc, &mut pot_pin), CONFIG.pot_reversed);
             let out = ctl.update(now, pot);
             esc.set_duty_hw(duty_counts(pulse_us(out)));
         }
 
         if now >= next_status {
             next_status = now + STATUS_MS;
-            send_status(&mut usb, &ctl.status(), oled_ok);
+            send_status(&mut usb, &ctl.status(), speed_oled.ok, time_oled.ok);
         }
 
-        if now >= next_oled {
-            if !oled_ok {
-                oled_ok = display.init().is_ok();
-            }
-            if oled_ok {
-                oled_ok = draw(&mut display, &ctl.status()).is_ok();
-            }
-            next_oled = now + if oled_ok { OLED_MS } else { OLED_PROBE_MS };
-        }
+        let st = ctl.status();
+        speed_oled.service(now, &st, draw_speed);
+        time_oled.service(now, &st, draw_time);
     }
 }
 
@@ -205,50 +268,114 @@ fn send(usb: &mut UsbSerialJtag<'_, Blocking>, bytes: &[u8]) {
     let _ = usb.flush_tx_nb();
 }
 
-fn send_status(usb: &mut UsbSerialJtag<'_, Blocking>, st: &Status, oled_ok: bool) {
-    let mut line = TextBuf::<96>::new();
-    if write_status(&mut line, st, oled_ok).is_ok() {
+fn send_status(usb: &mut UsbSerialJtag<'_, Blocking>, st: &Status, oled: bool, oled2: bool) {
+    let mut line = TextBuf::<STATUS_LINE_MAX>::new();
+    if write_status(&mut line, st, oled, oled2).is_ok() {
         send(usb, line.as_bytes());
     }
 }
 
-/// Redraw the OLED:
+/// Draw a small line of text with its top at `y`.
+fn small(d: &mut Display<'_, '_>, text: &str, y: i32) -> DrawResult {
+    let style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
+    Text::with_baseline(text, Point::new(0, y), style, Baseline::Top).draw(d)?;
+    Ok(())
+}
+
+/// Draw a large line of text with its top at `y`.
+fn big(d: &mut Display<'_, '_>, text: &str, y: i32) -> DrawResult {
+    let style = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+    Text::with_baseline(text, Point::new(0, y), style, Baseline::Top).draw(d)?;
+    Ok(())
+}
+
+/// Redraw the speed OLED:
 ///
 /// ```text
-/// USB control          <- or "POT control", or "POT: turn to 0"
+/// RUNNING              <- or "STOPPED", "STOPPED, knob to 0", "USB control"
 /// 42.5 %               <- throttle sent to the ESC, large
 /// set 50.0%  1425us    <- target before the ramp, pulse width
 /// pot 12.3%
 /// ```
-fn draw(d: &mut Display<'_>, st: &Status) -> Result<(), display_interface::DisplayError> {
-    let small = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
-    let big = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+fn draw_speed(d: &mut Display<'_, '_>, st: &Status) -> DrawResult {
     let mut text = TextBuf::<24>::new();
     d.clear_buffer();
 
-    let head = match (st.source, st.pot_armed) {
-        (Source::Usb, _) => "USB control",
-        (Source::Pot, true) => "POT control",
-        (Source::Pot, false) => "POT: turn to 0",
+    let head = match (st.source, st.running, st.pot_armed) {
+        (Source::Usb, _, _) => "USB control",
+        (Source::Local, true, _) => "RUNNING",
+        (Source::Local, false, true) => "STOPPED",
+        (Source::Local, false, false) => "STOPPED, knob to 0",
     };
-    Text::with_baseline(head, Point::new(0, 0), small, Baseline::Top).draw(d)?;
+    small(d, head, 0)?;
 
     let _ = write!(text, "{}.{} %", st.out / 10, st.out % 10);
-    Text::with_baseline(text.as_str(), Point::new(0, 14), big, Baseline::Top).draw(d)?;
+    big(d, text.as_str(), 14)?;
 
+    // While stopped, show the speed the next run will use.
+    let set = if st.source == Source::Local {
+        st.set
+    } else {
+        st.target
+    };
     text.clear();
     let _ = write!(
         text,
         "set {}.{}%  {}us",
-        st.target / 10,
-        st.target % 10,
+        set / 10,
+        set % 10,
         pulse_us(st.out)
     );
-    Text::with_baseline(text.as_str(), Point::new(0, 40), small, Baseline::Top).draw(d)?;
+    small(d, text.as_str(), 40)?;
 
     text.clear();
     let _ = write!(text, "pot {}.{}%", st.pot / 10, st.pot % 10);
-    Text::with_baseline(text.as_str(), Point::new(0, 52), small, Baseline::Top).draw(d)?;
+    small(d, text.as_str(), 52)?;
+
+    d.flush()
+}
+
+/// Redraw the time OLED:
+///
+/// ```text
+/// TIME LEFT            <- or "NO TIME SET", "STOPPED", "USB control"
+/// 4:32                 <- time left, or the next run's time, large
+/// timed run            <- what the number means
+/// ```
+fn draw_time(d: &mut Display<'_, '_>, st: &Status) -> DrawResult {
+    let mut text = TextBuf::<24>::new();
+    let mut cap = TextBuf::<24>::new();
+    let _ = write!(cap, "safety stop ");
+    let _ = write_mmss(&mut cap, CONFIG.continuous_max_ms);
+    d.clear_buffer();
+
+    let (head, time, note) = match st.source {
+        Source::Usb => ("USB control", None, "timer on the page"),
+        Source::Local if st.running && st.timed => ("TIME LEFT", Some(st.left_ms), "timed run"),
+        Source::Local if st.running => ("NO TIME SET", Some(st.left_ms), "left to the cap"),
+        Source::Local if st.preset_ms > 0 => ("STOPPED", Some(st.preset_ms), "next run's time"),
+        Source::Local => ("STOPPED", None, "no time set"),
+    };
+    small(d, head, 0)?;
+    match time {
+        Some(ms) => {
+            let _ = write_mmss(&mut text, ms);
+        }
+        None => {
+            let _ = write!(text, "--:--");
+        }
+    }
+    big(d, text.as_str(), 14)?;
+    small(d, note, 40)?;
+    // Runs with no time set stop at the cap; say when.
+    let capped = if st.running {
+        !st.timed
+    } else {
+        st.preset_ms == 0
+    };
+    if st.source == Source::Local && capped {
+        small(d, cap.as_str(), 52)?;
+    }
 
     d.flush()
 }

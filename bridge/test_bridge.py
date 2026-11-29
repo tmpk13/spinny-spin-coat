@@ -40,14 +40,24 @@ def test_throttle_command_format():
 
 
 def test_parse_status():
-    assert parse_status("S src=usb tgt=425 out=300 us=1300 pot=7 arm=0 oled=1") == {
-        "src": "usb",
+    line = (
+        "S src=local tgt=425 out=300 us=1300 pot=7 arm=0 set=425 run=1 timer=1"
+        " left=295 preset=300 oled=1 oled2=0"
+    )
+    assert parse_status(line) == {
+        "src": "local",
         "tgt": 425,
         "out": 300,
         "us": 1300,
         "pot": 7,
         "arm": 0,
+        "set": 425,
+        "run": 1,
+        "timer": 1,
+        "left": 295,
+        "preset": 300,
         "oled": 1,
+        "oled2": 0,
     }
     for junk in ["", "E bad command", "S", "S src=usb", "S out=1 junk", "Sx src=usb out=1"]:
         assert parse_status(junk) is None, junk
@@ -88,10 +98,10 @@ def test_runner_ends_run_when_firmware_returns_to_knob():
     r = Runner()
     r.run(40, 0, now=0.0)
     # Stale status from before the run command: ignored.
-    assert r.on_status({"src": "pot", "out": 0}, now=0.2) is None
+    assert r.on_status({"src": "local", "out": 0}, now=0.2) is None
     assert r.running
     assert r.on_status({"src": "usb", "out": 400}, now=1.0) is None
-    note = r.on_status({"src": "pot", "out": 0}, now=3.0)
+    note = r.on_status({"src": "local", "out": 0}, now=3.0)
     assert note and "knob" in note
     assert not r.running
     assert r.tick(3.5) == ([], None)  # no keepalive grabs control back
@@ -138,7 +148,7 @@ class FakeFirmware:
         os.set_blocking(self.master, False)
         self.path = os.ttyname(self.slave)
         self.received: list[str] = []
-        self.src = "pot"
+        self.src = "local"
         self.tgt = 0
         self.last_cmd = 0.0
         self._quit = threading.Event()
@@ -153,7 +163,7 @@ class FakeFirmware:
         elif line == "s":
             self.src, self.tgt = "usb", 0
         elif line == "p":
-            self.src, self.tgt = "pot", 0
+            self.src, self.tgt = "local", 0
 
     def _run(self) -> None:
         buf = b""
@@ -170,7 +180,7 @@ class FakeFirmware:
                 self._handle(line.decode().strip())
             now = time.monotonic()
             if self.src == "usb" and now - self.last_cmd > self.TIMEOUT_S:
-                self.src, self.tgt = "pot", 0
+                self.src, self.tgt = "local", 0
             if now >= next_status:
                 next_status = now + 0.1
                 status = f"S src={self.src} tgt={self.tgt} out={self.tgt} us={1000 + self.tgt} pot=0 arm=1 oled=0\n"

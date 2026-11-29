@@ -88,7 +88,7 @@
             <dt>Target</dt><dd id="tgt">--</dd>
             <dt>Pulse</dt><dd id="us">--</dd>
             <dt>Knob</dt><dd id="pot">--</dd>
-            <dt>OLED</dt><dd id="oled">--</dd>
+            <dt>OLEDs</dt><dd id="oled">--</dd>
         </dl>
     </section>
 
@@ -133,6 +133,7 @@ function onSpeedInput(v) {
 }
 
 const pct = (permille) => (Number(permille) / 10).toFixed(1);
+const mmss = (secs) => Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0");
 
 function onState(m) {
     const ok = m.port !== null;
@@ -152,12 +153,14 @@ function onState(m) {
     $("out").textContent = pct(f.out);
     $("tgt").textContent = pct(f.tgt) + " %";
     $("us").textContent = f.us + " us";
-    $("oled").textContent = f.oled === 1 ? "yes" : "no";
+    const yes = (v) => v === 1 ? "yes" : "no";
+    $("oled").textContent = "speed " + yes(f.oled) + ", time " + yes(f.oled2);
     const armed = f.arm === 1;
-    $("pot").textContent = pct(f.pot) + " %" + (f.src === "pot" && !armed ? " (turn to 0 to use)" : "");
+    $("pot").textContent = pct(f.pot) + " %" + (f.src === "local" && !armed ? " (turn to 0 to start with it)" : "");
     $("src").textContent = f.src === "usb"
         ? (m.running ? "running from this page" : "stopped from this page")
-        : "controlled by the knob";
+        : f.run === 1 ? "running from the knob and buttons, " + mmss(f.left) + " left"
+        : "controlled by the knob and buttons";
 }
 
 function connect() {
